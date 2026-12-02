@@ -1,0 +1,80 @@
+name: Build APK from zip
+on:
+  push:
+    paths: ['*.zip']      # срабатывает, когда в корень репозитория загружен zip
+  workflow_dispatch:
+
+permissions:
+  contents: write         # нужно, чтобы выложить APK в Releases
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Unpack newest zip
+        run: |
+          ZIP=""; BEST=0
+          for z in *.zip; do
+            [ -f "$z" ] || continue
+            t=$(git log -1 --format=%ct -- "$z")
+            if [ "$t" -ge "$BEST" ]; then BEST=$t; ZIP="$z"; fi
+          done
+          [ -n "$ZIP" ] || { echo "В корне репозитория нет zip"; exit 1; }
+          echo "Беру: $ZIP"
+          echo "ZIP=$ZIP" >> "$GITHUB_ENV"
+          mkdir -p /tmp/proj && unzip -q "$ZIP" -d /tmp/proj
+          PKG=$(find /tmp/proj -name package.json -not -path '*/node_modules/*' | head -1)
+          [ -n "$PKG" ] || { echo "В zip нет package.json"; exit 1; }
+          echo "ROOT=$(dirname "$PKG")" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install dependencies
+        working-directory: ${{ env.ROOT }}
+        run: npm install
+
+      - name: Add Android platform
+        working-directory: ${{ env.ROOT }}
+        run: npx cap add android
+
+      - name: Allow cleartext HTTP
+        working-directory: ${{ env.ROOT }}
+        run: |
+          M=android/app/src/main/AndroidManifest.xml
+          grep -q usesCleartextTraffic "$M" || sed -i 's/<application/<application android:usesCleartextTraffic="true"/' "$M"
+          grep -q 'usesCleartextTraffic="true"' "$M"
+
+      - name: Sync web assets
+        working-directory: ${{ env.ROOT }}
+        run: npx cap sync android
+
+      - name: Build debug APK
+        working-directory: ${{ env.ROOT }}/android
+        run: ./gradlew assembleDebug
+
+      - name: Collect APK
+        run: cp "$ROOT/android/app/build/outputs/apk/debug/app-debug.apk" concierge.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: concierge-debug-apk
+          path: concierge.apk
+
+      - name: Publish to Releases (прямая ссылка на APK)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --cleanup-tag -y || true
+          gh release create latest concierge.apk --title "Concierge APK" --notes "Собрано из $ZIP"
+          
